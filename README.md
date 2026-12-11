@@ -148,11 +148,17 @@ Time-triggered actions that survive compaction and session restarts.
 A two-tier `UserPromptSubmit` hook:
 
 - **Tier 1 (every prompt, ~1ms):** A lightweight timestamp check. If
-  less than 60 minutes have elapsed since the last check, exit
-  immediately. Cost: one `stat()` call.
-- **Tier 2 (every 60 minutes):** Parse all `reminders.md` files, find
-  due reminders, inject them into Claude's context via
-  `additionalContext`.
+  less than 60 minutes have elapsed since this project's last check,
+  exit immediately. Cost: one `stat()` call.
+- **Tier 2 (every 60 minutes):** Parse the current project's
+  `reminders.md`, find due reminders, inject them into Claude's context
+  via `additionalContext`.
+
+Reminders are scoped to the project that owns them: a reminder written
+in project A reaches Claude only in project A's sessions. Reminders due
+in *other* projects are shown to the user alone (never injected into
+Claude's context) as a one-line daily digest, so nothing goes unseen
+while that project's window is closed.
 
 Supports one-shot date reminders, daily checks, and recurring schedules
 (daily/weekly). If reminders fire repeatedly without being acted on,
@@ -480,7 +486,8 @@ python3 -m unittest test_rebalance -v
 - Drift detection (orphan auto-indexing, oversized leaves)
 - Update staleness check (cache, expiry, offline fallback)
 - Guardrails: soft layer, hard layer, confirm mode, self-allowlist
-- Reminders: tier 1 gating, date/daily/recurring parsing, escalation
+- Reminders: tier 1 gating, date/daily/recurring parsing, escalation,
+  project scoping
 
 ## Concurrency
 

@@ -2512,6 +2512,166 @@ class TestRemindersEscalation(unittest.TestCase):
         self.assertEqual(_read_fire_count(), 0)
 
 
+class TestRemindersProjectScope(unittest.TestCase):
+    """Reminders reach Claude only in the project that owns them.
+
+    Regression: the hook used to glob every project's reminders.md and
+    emit the result as systemMessage — shown to the user, invisible to
+    Claude. Reminders from one project then fired in every other
+    project's window, nobody could act on them, and the escalation
+    counter climbed to "CRITICAL: ignored 50 times".
+    """
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.root = os.path.join(self.tmpdir, "projects")
+        self.orig = (reminders.STATE_DIR, reminders.projects_root,
+                     reminders.find_reminder_files,
+                     reminders.RECURRING_STATE_FILE)
+        reminders.STATE_DIR = os.path.join(self.tmpdir, "state")
+        reminders.projects_root = lambda: self.root
+        reminders.RECURRING_STATE_FILE = os.path.join(
+            self.tmpdir, "recurring-state")
+        self.file_a = self._reminders("proj-a", "- 2025-01-01 — Task A\n")
+        self.file_b = self._reminders(
+            "proj-b", "- 2025-03-01 — Task B2\n- 2025-02-01 — Task B\n")
+        reminders.find_reminder_files = lambda: [self.file_a, self.file_b]
+
+    def tearDown(self):
+        (reminders.STATE_DIR, reminders.projects_root,
+         reminders.find_reminder_files,
+         reminders.RECURRING_STATE_FILE) = self.orig
+        shutil.rmtree(self.tmpdir)
+
+    def _reminders(self, slug, body):
+        memory_dir = os.path.join(self.root, slug, "memory")
+        os.makedirs(memory_dir)
+        path = os.path.join(memory_dir, "reminders.md")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("# Reminders\n\n## Date reminders\n" + body)
+        return path
+
+    def _payload(self, slug):
+        return {
+            "hook_event_name": "UserPromptSubmit",
+            "transcript_path": os.path.join(self.root, slug, "session.jsonl"),
+        }
+
+    def _reopen_gate(self, key):
+        """Backdate a tier 1 timestamp so the next call checks again."""
+        path = os.path.join(reminders.STATE_DIR, f"{key}.last-check")
+        old = time.time() - 2 * 24 * 3600
+        os.utime(path, (old, old))
+
+    def test_project_from_transcript_path(self):
+        """The project is the directory the session transcript lives in."""
+        project_dir = reminders.current_project_dir(self._payload("proj-a"))
+        self.assertEqual(os.path.basename(project_dir), "proj-a")
+
+    def test_project_from_cwd_fallback(self):
+        """Without a transcript path, cwd is slugified like Claude Code does."""
+        project_dir = reminders.current_project_dir(
+            {"cwd": "c:\\Projects\\My App"})
+        self.assertEqual(os.path.basename(project_dir),
+                         os.path.normcase("c--Projects-My-App"))
+
+    def test_project_unknown(self):
+        """No payload means no project."""
+        self.assertIsNone(reminders.current_project_dir({}))
+        self.assertIsNone(reminders.project_key(None))
+
+    def test_split_reminder_files(self):
+        """Files are split into the current project's and the rest."""
+        project_dir = reminders.current_project_dir(self._payload("proj-a"))
+        own, others = reminders.split_reminder_files(
+            [self.file_a, self.file_b], project_dir)
+        self.assertEqual(own, [self.file_a])
+        self.assertEqual(others, [self.file_b])
+
+    def test_own_reminders_go_to_claude(self):
+        """The owning project's reminders land in additionalContext."""
+        out = reminders.build_output(self._payload("proj-a"))
+        hook_out = out["hookSpecificOutput"]
+        self.assertEqual(hook_out["hookEventName"], "UserPromptSubmit")
+        self.assertIn("Task A", hook_out["additionalContext"])
+        self.assertIn(self.file_a, hook_out["additionalContext"])
+
+    def test_other_projects_never_reach_claude(self):
+        """Another project's reminders stay out of Claude's context."""
+        out = reminders.build_output(self._payload("proj-a"))
+        self.assertNotIn("Task B", out["hookSpecificOutput"]["additionalContext"])
+        # The user gets a count, not the tasks themselves.
+        self.assertIn("proj-b — 2 (oldest 2025-02-01)", out["systemMessage"])
+        self.assertNotIn("Task B", out["systemMessage"])
+
+    def test_project_without_reminders_gets_no_context(self):
+        """A project with no reminders of its own injects nothing."""
+        out = reminders.build_output(self._payload("proj-c"))
+        self.assertNotIn("hookSpecificOutput", out)
+        self.assertIn("proj-a — 1", out["systemMessage"])
+        self.assertIn("proj-b — 2", out["systemMessage"])
+        self.assertNotIn("CRITICAL", out["systemMessage"])
+
+    def test_unknown_project_gets_digest_only(self):
+        """With no payload every project counts as 'other'."""
+        out = reminders.build_output({})
+        self.assertNotIn("hookSpecificOutput", out)
+        self.assertIn("proj-a — 1", out["systemMessage"])
+
+    def test_gates_silence_repeat_prompts(self):
+        """Within the intervals the hook says nothing at all."""
+        self.assertTrue(reminders.build_output(self._payload("proj-a")))
+        self.assertEqual(reminders.build_output(self._payload("proj-a")), {})
+
+    def test_gate_is_per_project(self):
+        """One project's check doesn't close another project's gate."""
+        reminders.build_output(self._payload("proj-a"))
+        out = reminders.build_output(self._payload("proj-b"))
+        self.assertIn("Task B", out["hookSpecificOutput"]["additionalContext"])
+        # The other-projects digest already ran today.
+        self.assertNotIn("other projects", out["systemMessage"])
+
+    def test_fire_count_is_per_project(self):
+        """Escalation counts only firings in the owning project."""
+        key_a = reminders.project_key(
+            reminders.current_project_dir(self._payload("proj-a")))
+        reminders.build_output(self._payload("proj-a"))
+        # Prompts in unrelated projects don't escalate proj-a.
+        reminders.build_output(self._payload("proj-b"))
+        reminders.build_output(self._payload("proj-c"))
+        self.assertEqual(reminders._read_fire_count(key=key_a), 1)
+
+        self._reopen_gate(key_a)
+        out = reminders.build_output(self._payload("proj-a"))
+        self.assertEqual(reminders._read_fire_count(key=key_a), 2)
+        self.assertIn("fired 2 times",
+                      out["hookSpecificOutput"]["additionalContext"])
+
+    def test_cleared_reminders_reset_fire_count(self):
+        """Once nothing is due in the project, its count goes back to 0."""
+        key_a = reminders.project_key(
+            reminders.current_project_dir(self._payload("proj-a")))
+        reminders.build_output(self._payload("proj-a"))
+        with open(self.file_a, "w", encoding="utf-8") as f:
+            f.write("# Reminders\n")
+        self._reopen_gate(key_a)
+        out = reminders.build_output(self._payload("proj-a"))
+        self.assertNotIn("hookSpecificOutput", out)
+        self.assertEqual(reminders._read_fire_count(key=key_a), 0)
+
+    def test_digest_leaves_recurring_state_alone(self):
+        """Peeking at other projects must not mark their recurring items fired."""
+        with open(self.file_b, "a", encoding="utf-8") as f:
+            f.write("\n## Recurring\n- daily 00:00 — Daily B\n")
+        out = reminders.build_output(self._payload("proj-a"))
+        self.assertNotIn("Daily B", json.dumps(out, ensure_ascii=False))
+        state = reminders._load_recurring_state()
+        self.assertFalse(any("Daily B" in k for k in state))
+        # ...and it still fires in its own project.
+        out = reminders.build_output(self._payload("proj-b"))
+        self.assertIn("Daily B", out["hookSpecificOutput"]["additionalContext"])
+
+
 class TestBootstrapDirective(unittest.TestCase):
     """Regression tests for the MEMORY.md bootstrap directive.
 

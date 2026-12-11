@@ -9,16 +9,29 @@ session restarts. This hook makes reminders mechanical.
 
 Two-tier architecture:
   Tier 1: Lightweight timestamp check (~1ms per prompt). If less than
-          CHECK_INTERVAL minutes have elapsed since last check, exit
-          immediately. Cost: one stat() call.
-  Tier 2: Parse all reminders.md files, find due reminders, inject them
-          into Claude's context via hookSpecificOutput.additionalContext.
+          CHECK_INTERVAL minutes have elapsed since this project's last
+          check, exit immediately. Cost: one stat() call.
+  Tier 2: Parse the current project's reminders.md, find due reminders,
+          inject them into Claude's context via
+          hookSpecificOutput.additionalContext.
+
+Reminders are scoped to the project whose session fired the hook (read
+from the hook payload on stdin: transcript_path, falling back to cwd).
+A reminder written in project A is handed to Claude only in project A:
+Claude in project B can't act on it and must not be told to stop its
+work for it. Reminders due in *other* projects go to the user alone
+(systemMessage, never Claude's context) as a one-line digest, at most
+once per OTHER_PROJECTS_INTERVAL. The tier 1 gate and the escalation
+counter are kept per project.
+
+Note the two output channels: systemMessage is shown to the user and is
+invisible to Claude; only additionalContext reaches the model. Emitting
+due reminders as systemMessage alone makes them fire forever "ignored".
 
 Supports one-shot date reminders, daily checks, and recurring schedules
 (daily/weekly). Escalation pressure increases urgency if reminders fire
 repeatedly without being acted on.
 
-The hook receives prompt info on stdin (ignored — we only care about time).
 Exit 0 always (this is advisory, never blocks).
 """
 
@@ -39,8 +52,9 @@ def open(*args, **kwargs):  # noqa: A001 — intentional builtins.open override 
         kwargs.setdefault("encoding", "utf-8")
     return _std_open(*args, **kwargs)
 
-# Ensure stdout/stderr can emit non-ASCII on cp1251 consoles.
-for _stream in (sys.stdout, sys.stderr):
+# Ensure stdin can be READ (the hook payload is UTF-8 JSON and may carry
+# a non-ASCII cwd) and stdout/stderr can emit non-ASCII on cp1251 consoles.
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(encoding="utf-8")
     except Exception:
@@ -49,45 +63,148 @@ for _stream in (sys.stdout, sys.stderr):
 # ── Configuration ────────────────────────────────────────────────────
 
 CHECK_INTERVAL = 60  # minutes between tier 2 checks
+OTHER_PROJECTS_INTERVAL = 24 * 60  # minutes between other-project digests
 TIMESTAMP_FILE = os.path.expanduser("~/.alzheimer-last-check")
+# Per-project state (tier 1 timestamps, fire counts): one small file per
+# project key in this directory.
+STATE_DIR = os.path.expanduser("~/.alzheimer-reminders")
+OTHER_PROJECTS_KEY = "_other-projects"  # never a slug: slugs have no "_"
+
+
+def _state_file(default_path, key, suffix):
+    """Return the state file for `key`, or `default_path` when key is None.
+
+    key=None keeps the original single global file; a key gives that
+    project its own file under STATE_DIR.
+    """
+    if key is None:
+        return default_path
+    return os.path.join(STATE_DIR, f"{key}.{suffix}")
+
+
+def _write_state(path, text):
+    """Write a small state file, creating its directory. Never raises."""
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+    except OSError:
+        pass
+
 
 # ── Tier 1: timestamp gate ───────────────────────────────────────────
 
-def should_check(now=None, interval=None):
+def should_check(now=None, interval=None, key=None):
     """Return True if enough time has elapsed since last check.
 
-    Reads a single timestamp file. Cost: one stat() + one read.
+    Reads a single timestamp file (the project's own when `key` is
+    given). Cost: one stat() + one read.
     """
     if now is None:
         now = time.time()
     if interval is None:
         interval = CHECK_INTERVAL
 
-    if not os.path.exists(TIMESTAMP_FILE):
+    path = _state_file(TIMESTAMP_FILE, key, "last-check")
+    if not os.path.exists(path):
         return True
 
     try:
-        mtime = os.path.getmtime(TIMESTAMP_FILE)
+        mtime = os.path.getmtime(path)
         return (now - mtime) >= (interval * 60)
     except OSError:
         return True
 
 
-def touch_timestamp():
+def touch_timestamp(key=None):
     """Update the timestamp file to now."""
-    try:
-        with open(TIMESTAMP_FILE, "w") as f:
-            f.write(str(time.time()))
-    except OSError:
-        pass
+    _write_state(_state_file(TIMESTAMP_FILE, key, "last-check"),
+                 str(time.time()))
 
 
 # ── Tier 2: reminder parsing ────────────────────────────────────────
 
+def projects_root():
+    """Directory holding Claude Code's per-project directories."""
+    return os.path.normpath(os.path.expanduser("~/.claude/projects"))
+
+
 def find_reminder_files():
     """Find all reminders.md files in Claude project memory directories."""
-    pattern = os.path.expanduser("~/.claude/projects/*/memory/reminders.md")
+    pattern = os.path.join(projects_root(), "*", "memory", "reminders.md")
     return glob.glob(pattern)
+
+
+# ── Project scoping ──────────────────────────────────────────────────
+
+def read_hook_input():
+    """Read the UserPromptSubmit payload (JSON on stdin).
+
+    Returns {} when there is no payload (manual run from a terminal) or
+    it can't be parsed — the project is then treated as unknown.
+    """
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+        data = json.load(sys.stdin)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _norm(path):
+    """Absolute, case-normalised path for comparisons."""
+    return os.path.normcase(os.path.abspath(os.path.expanduser(path)))
+
+
+def current_project_dir(hook_input):
+    """Return the Claude project dir of the session that fired the hook.
+
+    Prefers transcript_path — the session's .jsonl sits inside
+    <projects_root>/<slug>/ — and falls back to slugifying cwd the way
+    Claude Code does (every non-alphanumeric character becomes "-").
+    Returns a normalised path, or None when the project is unknown.
+    """
+    root = _norm(projects_root())
+    transcript = hook_input.get("transcript_path")
+    if isinstance(transcript, str) and transcript:
+        path = _norm(transcript)
+        if path.startswith(root + os.sep):
+            slug = path[len(root) + 1:].split(os.sep, 1)[0]
+            if slug:
+                return os.path.join(root, slug)
+    cwd = hook_input.get("cwd")
+    if isinstance(cwd, str) and cwd:
+        slug = re.sub(r"[^A-Za-z0-9]", "-", cwd)
+        return os.path.join(root, os.path.normcase(slug))
+    return None
+
+
+def project_key(project_dir):
+    """State-file key for a project dir (its slug), or None if unknown."""
+    if not project_dir:
+        return None
+    return os.path.basename(project_dir) or None
+
+
+def split_reminder_files(files, project_dir):
+    """Split reminders.md paths into (this project's, other projects')."""
+    if not project_dir:
+        return [], list(files)
+    prefix = _norm(project_dir) + os.sep
+    own, others = [], []
+    for path in files:
+        (own if _norm(path).startswith(prefix) else others).append(path)
+    return own, others
+
+
+def project_label(reminder_file):
+    """Name of the project a reminders.md belongs to (its slug)."""
+    # <projects_root>/<slug>/memory/reminders.md
+    return os.path.basename(os.path.dirname(os.path.dirname(
+        os.path.abspath(reminder_file))))
 
 
 def parse_date_reminders(content):
@@ -293,29 +410,26 @@ def _save_recurring_state(state):
 
 # ── Fire count (escalation pressure) ────────────────────────────────
 
-def _read_fire_count():
+def _read_fire_count(key=None):
     """Read how many consecutive times reminders have fired without being cleared."""
-    if not os.path.exists(FIRE_COUNT_FILE):
+    path = _state_file(FIRE_COUNT_FILE, key, "fire-count")
+    if not os.path.exists(path):
         return 0
     try:
-        with open(FIRE_COUNT_FILE) as f:
+        with open(path) as f:
             return int(f.read().strip())
     except (ValueError, OSError):
         return 0
 
 
-def _write_fire_count(count):
+def _write_fire_count(count, key=None):
     """Write the fire count."""
-    try:
-        with open(FIRE_COUNT_FILE, "w") as f:
-            f.write(str(count))
-    except OSError:
-        pass
+    _write_state(_state_file(FIRE_COUNT_FILE, key, "fire-count"), str(count))
 
 
-def _reset_fire_count():
+def _reset_fire_count(key=None):
     """Reset fire count to zero (reminders were acted on)."""
-    _write_fire_count(0)
+    _write_fire_count(0, key=key)
 
 
 def escalation_prefix(fire_count):
@@ -349,14 +463,20 @@ def escalation_prefix(fire_count):
 
 # ── Main ─────────────────────────────────────────────────────────────
 
-def collect_due_reminders(today=None, now=None):
-    """Scan all reminders.md files and collect everything that's due.
+def collect_due_reminders(today=None, now=None, files=None):
+    """Scan reminders.md files and collect everything that's due.
+
+    `files` defaults to every project's reminders.md; the hook passes
+    only the current project's.
 
     Returns list of strings describing due reminders.
     """
+    if files is None:
+        files = find_reminder_files()
+
     all_due = []
 
-    for path in find_reminder_files():
+    for path in files:
         try:
             with open(path) as f:
                 content = f.read()
@@ -379,26 +499,33 @@ def collect_due_reminders(today=None, now=None):
     return all_due
 
 
-def main():
-    """Entry point for UserPromptSubmit hook."""
-    # Tier 1: timestamp gate.
-    if not should_check():
-        sys.exit(0)
+def summarize_other_projects(files, today=None):
+    """Count overdue date reminders per project, for the user's digest.
 
-    # Tier 2: check reminders.
-    touch_timestamp()
+    Date reminders only: recurring ones record "fired today" as a side
+    effect of being checked, so peeking at another project's would
+    swallow them before that project's own session could see them.
 
-    due = collect_due_reminders()
-    if not due:
-        # Nothing due — reset fire count (reminders were acted on).
-        _reset_fire_count()
-        sys.exit(0)
+    Returns list of (project_label, count, oldest_date) tuples.
+    """
+    if today is None:
+        today = datetime.now().strftime("%Y-%m-%d")
 
-    # Increment fire count (reminders are due but haven't been cleared).
-    fire_count = _read_fire_count() + 1
-    _write_fire_count(fire_count)
+    summary = []
+    for path in files:
+        try:
+            with open(path) as f:
+                content = f.read()
+        except OSError:
+            continue
+        dates = [d for d, _ in parse_date_reminders(content) if today >= d]
+        if dates:
+            summary.append((project_label(path), len(dates), min(dates)))
+    return summary
 
-    # Output as systemMessage for additionalContext.
+
+def format_due_message(due, fire_count, files=()):
+    """Build the text injected into Claude's context for due reminders."""
     prefix = escalation_prefix(fire_count)
     lines = [f"{prefix}Alzheimer reminders due:"]
     for item in due:
@@ -409,9 +536,86 @@ def main():
         "then remove completed one-shot reminders from reminders.md. "
         "Ignoring this will cause it to fire again with increasing urgency."
     )
+    for path in files:
+        lines.append(f"Reminders file: {path}")
+    return "\n".join(lines)
 
-    message = {"systemMessage": "\n".join(lines)}
-    print(json.dumps(message))
+
+def format_other_projects_notice(summary):
+    """Build the user-only line about reminders due in other projects."""
+    parts = [f"{label} — {count} (oldest {oldest})"
+             for label, count, oldest in summary]
+    return (
+        "Alzheimer: reminders due in other projects (not shown to Claude "
+        "here): " + "; ".join(parts) + ". Open that project to act on them."
+    )
+
+
+def build_output(hook_input, files=None):
+    """Decide what this prompt's hook run should emit.
+
+    Returns the hook's JSON output as a dict ({} = stay silent):
+      hookSpecificOutput.additionalContext — the current project's due
+        reminders, for Claude;
+      systemMessage — short notices for the user only.
+    """
+    project_dir = current_project_dir(hook_input)
+    key = project_key(project_dir)
+
+    # Tier 1: timestamp gates (per project + the daily other-projects one).
+    check_own = key is not None and should_check(key=key)
+    check_others = should_check(interval=OTHER_PROJECTS_INTERVAL,
+                                key=OTHER_PROJECTS_KEY)
+    if not (check_own or check_others):
+        return {}
+
+    # Tier 2: check reminders.
+    if files is None:
+        files = find_reminder_files()
+    own, others = split_reminder_files(files, project_dir)
+
+    context = None
+    notices = []
+
+    if check_own:
+        touch_timestamp(key=key)
+        due = collect_due_reminders(files=own)
+        if not due:
+            # Nothing due — reset fire count (reminders were acted on).
+            _reset_fire_count(key=key)
+        else:
+            # Due but not cleared yet — one more firing.
+            fire_count = _read_fire_count(key=key) + 1
+            _write_fire_count(fire_count, key=key)
+            context = format_due_message(due, fire_count, own)
+            notices.append(
+                f"Alzheimer: {len(due)} reminder(s) due in this project "
+                "— passed to Claude."
+            )
+
+    if check_others:
+        touch_timestamp(key=OTHER_PROJECTS_KEY)
+        summary = summarize_other_projects(others)
+        if summary:
+            notices.append(format_other_projects_notice(summary))
+
+    out = {}
+    if context:
+        out["hookSpecificOutput"] = {
+            "hookEventName": hook_input.get("hook_event_name")
+                             or "UserPromptSubmit",
+            "additionalContext": context,
+        }
+    if notices:
+        out["systemMessage"] = "\n".join(notices)
+    return out
+
+
+def main():
+    """Entry point for UserPromptSubmit hook."""
+    out = build_output(read_hook_input())
+    if out:
+        print(json.dumps(out))
     sys.exit(0)
 
 

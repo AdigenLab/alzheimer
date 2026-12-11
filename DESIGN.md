@@ -667,15 +667,41 @@ Reminders uses a two-tier hook architecture attached to
 sessions:
 
 1. **Tier 1 (every prompt, ~1ms):** A lightweight time check compares
-   the current wall clock against a single timestamp file
-   (`~/.alzheimer-last-check`). If less than N minutes have elapsed
-   since the last check, exit immediately. Cost: one `stat()` call
-   and one integer comparison.
+   the current wall clock against the project's timestamp file
+   (`~/.alzheimer-reminders/<project-slug>.last-check`). If less than N
+   minutes have elapsed since the last check, exit immediately. Cost:
+   one `stat()` call and one integer comparison.
 
-2. **Tier 2 (every N minutes):** Read the pinned `reminders.md` file,
-   compare each reminder's date/time against `now()`. If any reminders
-   are due, inject them into Claude's context via `additionalContext`.
-   Update the timestamp file.
+2. **Tier 2 (every N minutes):** Read the project's pinned
+   `reminders.md` file, compare each reminder's date/time against
+   `now()`. If any reminders are due, inject them into Claude's context
+   via `additionalContext`. Update the timestamp file.
+
+### Project scoping
+
+A reminder belongs to the project whose memory directory holds it, and
+is handed to Claude only in that project's sessions. The hook learns the
+project from its stdin payload (`transcript_path`, falling back to
+`cwd`). The tier 1 timestamp and the escalation fire count are kept per
+project under `~/.alzheimer-reminders/`.
+
+Two failure modes drove this, and they compound:
+
+- **Wrong channel.** A hook's `systemMessage` is shown to the user and
+  is invisible to the model; only `hookSpecificOutput.additionalContext`
+  reaches Claude. Emitted as `systemMessage` alone, reminders are never
+  acted on and the escalation counter climbs forever ("CRITICAL: ignored
+  50 times") without Claude ever having seen them.
+- **Wrong project.** Globbing every project's `reminders.md` fires
+  project A's reminders in project B's window, where Claude has neither
+  the context nor the mandate to act — and, once the channel is fixed,
+  would be told to "STOP" unrelated work for them.
+
+Reminders due in *other* projects are still surfaced, but to the user
+only: a one-line digest (project, count, oldest date) at most once per
+day, as `systemMessage`. Only date reminders are counted there —
+checking a recurring reminder records it as fired, so peeking at another
+project's would swallow it before its own session could see it.
 
 The tier 1 gate keeps per-prompt overhead negligible. The tier 2 check
 runs at a configurable interval (default: 60 minutes for date-level
